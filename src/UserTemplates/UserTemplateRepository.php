@@ -87,6 +87,47 @@ final class UserTemplateRepository
         );
     }
 
+    /**
+     * Every published and retired version of one named template, newest first,
+     * for the manager's history and restore.
+     *
+     * @return list<UserTemplate>
+     */
+    public function listVersions(string $scope, string $slot, string $name): array
+    {
+        $rows = QueryUtils::fetchRecords(
+            self::SELECT . ' WHERE t.`scope` = ? AND t.`slot` = ? AND t.`name` = ? AND t.`status` IN (?, ?)'
+            . ' ORDER BY t.`id` DESC',
+            [$scope, $slot, $name, TemplateStatus::Published->value, TemplateStatus::Retired->value]
+        );
+        return array_values(array_map(self::hydrate(...), array_filter($rows, is_array(...))));
+    }
+
+    /**
+     * Bring back an earlier version: its source is saved as a new version by
+     * this user and published, so the history keeps who restored what and
+     * when. If the template was active, the restored version is active too.
+     *
+     * @return int the new version's id
+     */
+    public function restore(UserTemplate $version, int $userId): int
+    {
+        return QueryUtils::inOuterTransaction(function () use ($version, $userId): int {
+            $id = $this->saveDraft(
+                $version->scope,
+                $version->slot,
+                $version->name,
+                $version->source,
+                $version->usedFields,
+                $version->datasetVersion,
+                $userId,
+            );
+            $draft = $this->find($id) ?? throw new \RuntimeException('The restored version was not saved');
+            $this->publish($draft);
+            return $id;
+        });
+    }
+
     public function find(int $id): ?UserTemplate
     {
         return $this->findOne(self::SELECT . ' WHERE t.`id` = ?', [$id]);
@@ -128,7 +169,7 @@ final class UserTemplateRepository
      */
     public function publish(UserTemplate $draft): void
     {
-        QueryUtils::inTransaction(function () use ($draft): void {
+        QueryUtils::inOuterTransaction(function () use ($draft): void {
             $previous = $this->findPublished($draft->scope, $draft->slot, $draft->name);
             QueryUtils::sqlStatementThrowException(
                 'UPDATE `user_templates` SET `status` = ?, `is_active` = 0'
@@ -193,7 +234,7 @@ final class UserTemplateRepository
             self::string($row, 'scope'),
             self::string($row, 'slot'),
             self::string($row, 'name'),
-            TemplateStatus::from(self::string($row, 'status')),
+            self::status($row),
             self::int($row, 'is_active') === 1,
             self::string($row, 'source'),
             $fields,
@@ -202,6 +243,17 @@ final class UserTemplateRepository
             trim(is_string($row['created_by_name'] ?? null) ? $row['created_by_name'] : ''),
             new \DateTimeImmutable(self::string($row, 'created_at')),
         );
+    }
+
+    /**
+     * @param array<mixed> $row
+     */
+    private static function status(array $row): TemplateStatus
+    {
+        // tryFrom, not from: a bad value is bad data (an exception the
+        // dashboard falls back from), not a ValueError.
+        return TemplateStatus::tryFrom(self::string($row, 'status'))
+            ?? throw new \UnexpectedValueException('user_templates.status is not a known status');
     }
 
     /**

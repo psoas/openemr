@@ -13,9 +13,12 @@ declare(strict_types=1);
 namespace OpenEMR\Tests\Isolated\UserTemplates;
 
 use OpenEMR\UserTemplates\SandboxedTemplateRenderer;
+use OpenEMR\UserTemplates\TemplateOutputTooLargeException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Twig\Error\Error as TwigError;
+use Twig\Error\RuntimeError;
+use Twig\Error\SyntaxError;
 use Twig\Sandbox\SecurityError;
 
 final class SandboxedTemplateRendererTest extends TestCase
@@ -83,6 +86,75 @@ final class SandboxedTemplateRendererTest extends TestCase
         } catch (TwigError $e) {
             $this->assertSame(2, $e->getTemplateLine());
         }
+    }
+
+    public function testJoinsStringsWithTheTilde(): void
+    {
+        $html = (new SandboxedTemplateRenderer())->render(
+            '{{ patient.full_name ~ " (" ~ patient.age ~ ")" }} {{ "Hi #{patient.full_name}" }}',
+            ['patient' => ['full_name' => 'Ann', 'age' => 67]]
+        );
+
+        $this->assertSame('Ann (67) Hi Ann', $html);
+    }
+
+    public function testStopsAStringGrowingPastTheLimitBeforeAnyOutput(): void
+    {
+        try {
+            (new SandboxedTemplateRenderer())->render(
+                '{% set s = "xxxxxxxxxx" %}{% for a in patient %}{% for b in patient %}{% set s = s ~ s %}{% endfor %}{% endfor %}{{ s|length }}',
+                ['patient' => array_fill_keys(range('a', 't'), 'v')]
+            );
+            $this->fail('A string past the limit was built');
+        } catch (RuntimeError $e) {
+            $this->assertInstanceOf(TemplateOutputTooLargeException::class, $e->getPrevious());
+        }
+    }
+
+    public function testStopsOutputAsSoonAsItPassesTheLimit(): void
+    {
+        $this->expectException(TemplateOutputTooLargeException::class);
+
+        (new SandboxedTemplateRenderer())->render(
+            '{% for a in patient %}{% for b in patient %}' . str_repeat('<p>' . str_repeat('x', 70) . '</p>', 60) . '{% endfor %}{% endfor %}',
+            ['patient' => array_fill_keys(range('a', 't'), 'v')]
+        );
+    }
+
+    public function testRefusesSourceLongerThanTheLimit(): void
+    {
+        $this->expectException(TemplateOutputTooLargeException::class);
+
+        (new SandboxedTemplateRenderer())->render(str_repeat('x', SandboxedTemplateRenderer::MAX_SOURCE_BYTES + 1), []);
+    }
+
+    #[DataProvider('limitProvider')]
+    public function testRefusesWhatCouldUseUnboundedTimeOrMemory(string $source, string $message): void
+    {
+        try {
+            (new SandboxedTemplateRenderer())->render($source, ['patient' => ['age' => 67]]);
+            $this->fail('The template was rendered');
+        } catch (SyntaxError $e) {
+            $this->assertSame($message, $e->getRawMessage());
+        }
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     *
+     * @codeCoverageIgnore Data providers run before coverage instrumentation starts.
+     */
+    public static function limitProvider(): array
+    {
+        return [
+            'range' => ['{% for i in 1..1000000 %}x{% endfor %}', 'Ranges such as 1..10 are not allowed'],
+            'three nested loops' => [
+                '{% for a in patient %}{% for b in patient %}{% for c in patient %}x{% endfor %}{% endfor %}{% endfor %}',
+                'Loops may be nested at most 2 deep',
+            ],
+            'huge decimals' => ['{{ patient.age|number_format(100000000) }}', 'number_format decimals must be a number from 0 to 6'],
+            'decimals from data' => ['{{ patient.age|number_format(patient.age) }}', 'number_format decimals must be a number from 0 to 6'],
+        ];
     }
 
     #[DataProvider('phoneProvider')]

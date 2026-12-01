@@ -24,6 +24,7 @@ namespace OpenEMR\Controllers\Interface\Super;
 use OpenEMR\Common\Acl\AccessDeniedHelper;
 use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Common\Csrf\CsrfUtils;
+use OpenEMR\Common\Logging\EventAuditLogger;
 use OpenEMR\UserTemplates\Dataset\DashboardCardDataset;
 use OpenEMR\UserTemplates\SandboxedTemplateRenderer;
 use OpenEMR\UserTemplates\ScanResult;
@@ -46,9 +47,6 @@ final readonly class UserTemplateManagerController
     /** The only card the proof of concept can replace. */
     public const SLOT = 'demographics';
 
-    /** Largest template source accepted, in bytes. */
-    private const MAX_SOURCE_BYTES = 50_000;
-
     /**
      * Template types for the type menu. Only the Demographics card is built;
      * the schedule windows come with the Visit List project.
@@ -70,6 +68,7 @@ final readonly class UserTemplateManagerController
         private Environment $twig,
         private SessionInterface $session,
         private LoggerInterface $logger,
+        private EventAuditLogger $auditLogger,
         private string $themeStylesheet,
         private bool $featureEnabled,
     ) {
@@ -97,9 +96,9 @@ final readonly class UserTemplateManagerController
             $action = $request->request->getString('action');
             $selected = $request->request->getString('template_name');
             $source = $request->request->getString('source');
-            if (strlen($source) > self::MAX_SOURCE_BYTES) {
+            if (strlen($source) > SandboxedTemplateRenderer::MAX_SOURCE_BYTES) {
                 $message = xl('The template is too large.');
-                $source = substr($source, 0, self::MAX_SOURCE_BYTES);
+                $source = substr($source, 0, SandboxedTemplateRenderer::MAX_SOURCE_BYTES);
             } else {
                 [$scan, $message, $selected] = match ($action) {
                     'check' => [$this->scanner->scan($source, $this->dataset), null, $selected],
@@ -108,9 +107,10 @@ final readonly class UserTemplateManagerController
                     'publish' => [...$this->publish($request->request->getInt('draft_id')), $selected],
                     'activate' => [...$this->activate($selected), $selected],
                     'revert' => [...$this->revert(), $selected],
+                    'restore' => [...$this->restore($request->request->getInt('version_id'), $selected), $selected],
                     default => [null, null, $selected],
                 };
-                if ($action === 'activate' || $action === 'revert') {
+                if (in_array($action, ['activate', 'revert', 'restore'], true)) {
                     // Those buttons don't send the editor; show the saved source.
                     $source = null;
                 }
@@ -125,6 +125,7 @@ final readonly class UserTemplateManagerController
         $published = $selected === '' ? null : $this->repository->findPublished($scope, self::SLOT, $selected);
         $draft = $selected === '' ? null : $this->repository->findPendingDraft($scope, self::SLOT, $selected);
         $source ??= $draft->source ?? $published->source ?? self::starterTemplate();
+        $versions = $selected === '' ? [] : $this->repository->listVersions($scope, self::SLOT, $selected);
         $scan ??= $this->scanner->scan($source, $this->dataset);
 
         $templates = [];
@@ -153,6 +154,13 @@ final readonly class UserTemplateManagerController
                 'message' => $message,
                 'published' => $published === null ? null : self::describe($published),
                 'draft' => $draft === null ? null : self::describe($draft),
+                'versions' => array_map(
+                    static fn(UserTemplate $version): array => self::describe($version) + [
+                        'status' => $version->status->value,
+                        'active' => $version->isActive,
+                    ],
+                    $versions
+                ),
                 'issues' => array_map(
                     static fn($issue): array => ['message' => $issue->message, 'line' => $issue->line],
                     $scan->issues
@@ -240,6 +248,13 @@ final readonly class UserTemplateManagerController
         $this->repository->publish($draft);
         $this->logger->info('Dashboard template published', ['template_id' => $draft->id, 'slot' => $draft->slot, 'name' => $draft->name]);
         $active = $this->repository->findActive($this->dataset->scope(), self::SLOT);
+        $this->audit(sprintf(
+            'Dashboard template "%s" version #%d published for the %s card%s',
+            $draft->name,
+            $draft->id,
+            self::SLOT,
+            $active?->id === $draft->id ? '; it is the active template, so the dashboard now shows it' : ''
+        ));
         return [$scan, $active?->id === $draft->id
             ? xl('Published. The dashboard now uses this version.')
             : xl('Published. Check Active to show it on the dashboard.')];
@@ -254,8 +269,16 @@ final readonly class UserTemplateManagerController
         if ($published === null) {
             return [null, xl('Publish the template before checking Active.')];
         }
+        $previous = $this->repository->findActive($this->dataset->scope(), self::SLOT);
         $this->repository->activate($published);
         $this->logger->info('Dashboard template made active', ['template_id' => $published->id, 'slot' => self::SLOT, 'name' => $name]);
+        $this->audit(sprintf(
+            'Dashboard template "%s" version #%d made active for the %s card (was: %s)',
+            $name,
+            $published->id,
+            self::SLOT,
+            $previous === null ? 'the core card' : sprintf('"%s" version #%d', $previous->name, $previous->id)
+        ));
         return [null, xl('The dashboard now uses this template.')];
     }
 
@@ -264,9 +287,70 @@ final readonly class UserTemplateManagerController
      */
     private function revert(): array
     {
+        $previous = $this->repository->findActive($this->dataset->scope(), self::SLOT);
         $this->repository->deactivate($this->dataset->scope(), self::SLOT);
         $this->logger->info('Dashboard templates deactivated; core card restored', ['slot' => self::SLOT]);
+        if ($previous !== null) {
+            $this->audit(sprintf(
+                'Dashboard template "%s" version #%d deactivated; the %s card is the core card again',
+                $previous->name,
+                $previous->id,
+                self::SLOT
+            ));
+        }
         return [null, xl('The dashboard uses the core card again. Your templates are still saved.')];
+    }
+
+    /**
+     * @return array{?ScanResult, string}
+     */
+    private function restore(int $versionId, string $name): array
+    {
+        $version = $this->repository->find($versionId);
+        if (
+            $version === null
+            || $version->slot !== self::SLOT
+            || $version->name !== $name
+            || $version->status !== TemplateStatus::Retired
+        ) {
+            return [null, xl('That version can no longer be restored.')];
+        }
+        // Check again: the dataset or the limits may have changed since it was published.
+        $scan = $this->scanner->scan($version->source, $this->dataset);
+        if (!$scan->isValid()) {
+            return [$scan, xl('That version no longer passes the check, so it was not restored.')];
+        }
+        $newId = $this->repository->restore($version, $this->currentUserId());
+        $this->logger->info('Dashboard template version restored', ['template_id' => $newId, 'restored_from' => $version->id, 'name' => $name]);
+        $active = $this->repository->findActive($this->dataset->scope(), self::SLOT);
+        $this->audit(sprintf(
+            'Dashboard template "%s" version #%d restored as version #%d for the %s card%s',
+            $name,
+            $version->id,
+            $newId,
+            self::SLOT,
+            $active?->id === $newId ? '; it is the active template, so the dashboard now shows it' : ''
+        ));
+        return [$scan, $active?->id === $newId
+            ? xl('Restored and published. The dashboard now uses this version.')
+            : xl('Restored and published. Check Active to show it on the dashboard.')];
+    }
+
+    /**
+     * Record a change to what the dashboard shows in the audit log, as an
+     * administration change made by the signed-in user.
+     */
+    private function audit(string $comment): void
+    {
+        $user = $this->session->get('authUser');
+        $group = $this->session->get('authProvider');
+        $this->auditLogger->newEvent(
+            'security-administration-update',
+            is_string($user) ? $user : '',
+            is_string($group) ? $group : '',
+            1,
+            $comment
+        );
     }
 
     /**

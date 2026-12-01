@@ -19,6 +19,7 @@ require_once('../globals.php');
 
 use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Common\Http\CurrentRequest;
+use OpenEMR\Common\Logging\EventAuditLogger;
 use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Controllers\Interface\Super\UserTemplateManagerController;
 use OpenEMR\Core\OEGlobalsBag;
@@ -40,6 +41,7 @@ $renderer = new SandboxedTemplateRenderer();
     ServiceContainer::getTwig(),
     SessionWrapperFactory::getInstance()->getActiveSession(),
     ServiceContainer::getLogger(),
+    EventAuditLogger::getInstance(),
     $globals->getString('css_header'),
     $globals->getBoolean(TemplateCardFactory::GLOBAL_SETTING),
 ))->dispatchAction(CurrentRequest::get())->send();

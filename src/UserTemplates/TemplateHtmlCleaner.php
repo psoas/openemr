@@ -44,13 +44,6 @@ final readonly class TemplateHtmlCleaner
         'details.open',
     ];
 
-    /** Classes that would take the card out of its place on the page. */
-    public const FORBIDDEN_CLASSES = [
-        'fixed-top', 'fixed-bottom', 'sticky-top',
-        'position-fixed', 'position-absolute', 'position-sticky',
-        'modal', 'modal-backdrop',
-    ];
-
     public function clean(string $html): string
     {
         return $this->purifier(false)->purify($html);
@@ -69,24 +62,44 @@ final readonly class TemplateHtmlCleaner
         $purifier = $this->purifier(true);
         $purifier->purify($html);
         $context = $purifier->context;
-        if (!$context instanceof HTMLPurifier_Context) {
-            return [];
-        }
-        $collector = $context->get('ErrorCollector');
-        if (!$collector instanceof HTMLPurifier_ErrorCollector) {
-            return [];
-        }
-        $errors = $collector->getRaw();
+        $collector = $context instanceof HTMLPurifier_Context ? $context->get('ErrorCollector') : null;
+        $errors = $collector instanceof HTMLPurifier_ErrorCollector ? $collector->getRaw() : [];
         if (!is_array($errors)) {
-            return [];
+            $errors = [];
         }
         $removals = [];
+        // HTMLPurifier drops classes off the allow-list without logging it.
+        foreach ($this->classesNotAllowed($html) as $class) {
+            $removals[sprintf('class %s is not on the allowed list', $class)] = true;
+        }
         foreach ($errors as $error) {
             if (is_array($error) && ($error[1] ?? null) === E_ERROR && is_string($error[2] ?? null)) {
                 $removals[$error[2]] = true;
             }
         }
         return array_keys($removals);
+    }
+
+    /**
+     * Classes used in the HTML that are not on the allow-list, in order of first use.
+     *
+     * @return list<string>
+     */
+    private function classesNotAllowed(string $html): array
+    {
+        $allowed = array_flip(AllowedClasses::all());
+        $document = \Dom\HTMLDocument::createFromString('<!doctype html><body>' . $html, LIBXML_NOERROR);
+        $found = [];
+        foreach ($document->querySelectorAll('[class]') as $element) {
+            $names = preg_split('/\s+/', trim($element->getAttribute('class') ?? ''), -1, PREG_SPLIT_NO_EMPTY);
+            foreach ($names === false ? [] : $names as $name) {
+                if (!isset($allowed[$name])) {
+                    $found[$name] = true;
+                }
+            }
+        }
+        // A class named like a number becomes an int key, so turn keys back into strings.
+        return array_map(strval(...), array_keys($found));
     }
 
     private function purifier(bool $collectErrors): HTMLPurifier
@@ -97,10 +110,11 @@ final readonly class TemplateHtmlCleaner
         $config->set('Cache.DefinitionImpl', null);
         // HTMLPurifier only knows HTML 4 tags, so the HTML 5 ones are defined here.
         $config->set('HTML.DefinitionID', 'openemr-user-templates');
-        $config->set('HTML.DefinitionRev', 1);
+        $config->set('HTML.DefinitionRev', 2);
         $config->set('HTML.AllowedElements', self::ALLOWED_ELEMENTS);
         $config->set('HTML.AllowedAttributes', self::ALLOWED_ATTRIBUTES);
-        $config->set('Attr.ForbiddenClasses', self::FORBIDDEN_CLASSES);
+        // Only classes on the allow-list; others are dropped from the class attribute.
+        $config->set('Attr.AllowedClasses', AllowedClasses::all());
         // No links to or resources from other sites, so a template can't send
         // patient data out in a URL.
         $config->set('URI.DisableExternal', true);

@@ -39,7 +39,18 @@ final class TemplateCardFactory
         if (!is_int($patientId) || $patientId <= 0) {
             return $coreCard;
         }
-        $template = (new UserTemplateRepository())->findActive(DashboardCardDataset::SCOPE, $slot);
+        $logger = ServiceContainer::getLogger();
+        try {
+            $template = (new UserTemplateRepository())->findActive(DashboardCardDataset::SCOPE, $slot);
+        } catch (\RuntimeException | \LogicException | \JsonException $e) {
+            // A missing table (global turned on before the upgrade ran) or a
+            // bad row must not break the dashboard: show the core card.
+            $logger->error('Could not load the active dashboard template; showing the core card instead', [
+                'slot' => $slot,
+                'exception' => $e,
+            ]);
+            return $coreCard;
+        }
         if ($template === null) {
             return $coreCard;
         }
@@ -49,7 +60,7 @@ final class TemplateCardFactory
             $coreCard,
             new DashboardCardDataset(new AclMainAccessChecker(), ServiceContainer::getClock()),
             new SandboxedTemplateRenderer(),
-            ServiceContainer::getLogger(),
+            $logger,
         );
     }
 }

@@ -5,9 +5,13 @@
  *
  * Wraps the core card it replaces: the card frame (title, collapse state,
  * edit button, ACL) comes from the core card, and only the body comes from
- * the sandboxed template. If the template fails (a Twig error, bad data,
- * a database error), the error is logged and the core card is shown
- * instead, so a broken template never breaks the dashboard.
+ * the sandboxed template. If the template fails (a Twig error, output over
+ * the size limit, bad data, a database error, a runtime or logic exception
+ * from a data loader), the error is logged and the core card is shown
+ * instead, so a broken template never breaks the dashboard. PHP \Error and
+ * \ErrorException (a TypeError, a PHP warning turned into an exception) are
+ * not caught: those are bugs in core code, and the project's PHPStan rule
+ * lets them reach the global handler.
  *
  * @package   OpenEMR
  * @link      https://www.open-emr.org
@@ -20,11 +24,9 @@ declare(strict_types=1);
 
 namespace OpenEMR\Patient\Cards;
 
-use OpenEMR\Common\Database\SqlQueryException;
 use OpenEMR\Events\Patient\Summary\Card\CardInterface;
 use OpenEMR\UserTemplates\Dataset\DashboardCardDataset;
 use OpenEMR\UserTemplates\SandboxedTemplateRenderer;
-use OpenEMR\UserTemplates\TemplateOutputTooLargeException;
 use OpenEMR\UserTemplates\UserTemplate;
 use Psr\Log\LoggerInterface;
 use Twig\Error\Error as TwigError;
@@ -124,7 +126,9 @@ final class TemplateCard implements CardInterface
                 $this->template->source,
                 [$this->dataset->rootName() => $this->dataset->build($this->pid)]
             );
-        } catch (TwigError | TemplateOutputTooLargeException | SqlQueryException $e) {
+        } catch (TwigError | \RuntimeException | \LogicException | \JsonException $e) {
+            // The boundary between an admin-uploaded template and the dashboard:
+            // any failure falls back to the core card.
             $this->logger->error('Dashboard template failed; showing the core card instead', [
                 'template_id' => $this->template->id,
                 'slot' => $this->template->slot,

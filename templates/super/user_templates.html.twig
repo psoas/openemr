@@ -134,6 +134,37 @@
                 {% endfor %}
                 </tbody>
             </table>
+
+            {% if versions is not empty %}
+                {# Every published and retired version, so an admin can see who changed the card and bring an earlier version back. #}
+                <form method="post" id="history-form">
+                    <input type="hidden" name="csrf_token_form" value="{{ csrfToken|attr }}">
+                    <input type="hidden" name="action" value="restore">
+                    <input type="hidden" name="template_name" value="{{ selected|attr }}">
+                    <div class="font-weight-bold mt-3 mb-1">{{ 'History'|xlt }}</div>
+                    <table class="table table-sm table-striped small mb-0">
+                        <thead><tr><th>{{ 'Version'|xlt }}</th><th>{{ 'Status'|xlt }}</th><th>{{ 'By'|xlt }}</th><th>{{ 'When'|xlt }}</th><th></th></tr></thead>
+                        <tbody>
+                        {% for version in versions %}
+                            <tr>
+                                <td>#{{ version.id|text }}</td>
+                                <td>
+                                    {% if version.status == 'published' %}{{ 'Published'|xlt }}{% if version.active %} <span class="badge badge-success">{{ 'Active'|xlt }}</span>{% endif %}{% else %}{{ 'Retired'|xlt }}{% endif %}
+                                </td>
+                                <td>{% if version.by %}{{ version.by|text }}{% else %}{{ 'Sample shipped with OpenEMR'|xlt }}{% endif %}</td>
+                                <td>{{ version.at|text }}</td>
+                                <td class="text-right">
+                                    {% if version.status == 'retired' %}
+                                        <button type="submit" name="version_id" value="{{ version.id|attr }}" class="btn btn-sm btn-outline-secondary py-0">{{ 'Restore'|xlt }}</button>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                    <small class="text-muted">{{ 'Restore publishes a copy of that version as the newest one. Publishing, restoring and changing the active template are recorded in the audit log.'|xlt }}</small>
+                </form>
+            {% endif %}
         </div>
 
         <div class="col-lg-6 mb-3 d-flex flex-column">

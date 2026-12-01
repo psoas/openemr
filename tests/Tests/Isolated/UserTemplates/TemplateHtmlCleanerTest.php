@@ -64,6 +64,7 @@ final class TemplateHtmlCleanerTest extends TestCase
             'toggle handler on details' => ['<details ontoggle="alert(1)"><summary>M</summary></details>', '<details><summary>M</summary></details>'],
             'inline style' => ['<div style="color:red">x</div>', '<div>x</div>'],
             'page-covering class' => ['<div class="position-fixed fixed-top text-danger">x</div>', '<div class="text-danger">x</div>'],
+            'class off the allow-list' => ['<span class="badge stretched-link my-own">x</span>', '<span class="badge">x</span>'],
         ];
     }
 
@@ -78,5 +79,15 @@ final class TemplateHtmlCleanerTest extends TestCase
     public function testReportsNothingForAllowedMarkup(): void
     {
         $this->assertSame([], (new TemplateHtmlCleaner())->findRemovals('<p class="mb-0">Ann &middot; 67</p>'));
+    }
+
+    public function testReportsClassesOffTheAllowList(): void
+    {
+        $removals = (new TemplateHtmlCleaner())->findRemovals('<div class="row fixed-top"><span class="badge my-own">x</span></div>');
+
+        $this->assertSame([
+            'class fixed-top is not on the allowed list',
+            'class my-own is not on the allowed list',
+        ], $removals);
     }
 }

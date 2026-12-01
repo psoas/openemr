@@ -11,6 +11,11 @@
  * methods or properties a template could reach. Autoescaping covers the
  * data; TemplateHtmlCleaner then cleans the HTML the template itself writes.
  *
+ * Size is limited while the template runs, not only afterwards: output is
+ * read in pieces and rendering stops as soon as it passes MAX_OUTPUT_BYTES,
+ * and TemplateLimitsNodeVisitor bounds strings built with ~, loop nesting,
+ * ranges and number_format decimals at compile time.
+ *
  * @package   OpenEMR
  * @link      https://www.open-emr.org
  * @author    David Eschelbacher
@@ -22,6 +27,7 @@ declare(strict_types=1);
 
 namespace OpenEMR\UserTemplates;
 
+use OpenEMR\UserTemplates\Twig\TemplateLimitsNodeVisitor;
 use Twig\Environment;
 use Twig\Loader\ArrayLoader;
 use Twig\Node\ModuleNode;
@@ -34,6 +40,9 @@ final readonly class SandboxedTemplateRenderer
 {
     /** Largest output a template may produce, in bytes. */
     public const MAX_OUTPUT_BYTES = 100_000;
+
+    /** Largest template source the renderer accepts, in bytes. */
+    public const MAX_SOURCE_BYTES = 50_000;
 
     public const ALLOWED_TAGS = ['if', 'for', 'set'];
 
@@ -56,7 +65,11 @@ final readonly class SandboxedTemplateRenderer
             'autoescape' => 'html',
             'cache' => false,
             'strict_variables' => false,
+            // Templates yield their output in pieces, so renderUncleaned()
+            // can stop as soon as the output passes the limit.
+            'use_yield' => true,
         ]);
+        $this->environment->addNodeVisitor(new TemplateLimitsNodeVisitor());
         $this->environment->addFilter(new TwigFilter('phone', self::formatPhone(...)));
 
         $policy = new SecurityPolicy(
@@ -105,11 +118,29 @@ final readonly class SandboxedTemplateRenderer
      */
     private function renderUncleaned(string $source, array $context): string
     {
-        $output = $this->sandbox->createTemplate($source, 'user template')->render($context);
-        if (strlen($output) > self::MAX_OUTPUT_BYTES) {
-            throw new TemplateOutputTooLargeException('The template produced more output than allowed');
+        if (strlen($source) > self::MAX_SOURCE_BYTES) {
+            throw new TemplateOutputTooLargeException('The template is longer than allowed');
+        }
+        $output = '';
+        foreach ($this->sandbox->createTemplate($source, 'user template')->stream($context) as $piece) {
+            $output .= self::pieceText($piece);
+            if (strlen($output) > self::MAX_OUTPUT_BYTES) {
+                throw new TemplateOutputTooLargeException('The template produced more output than allowed');
+            }
         }
         return $output;
+    }
+
+    private static function pieceText(mixed $piece): string
+    {
+        return match (true) {
+            is_string($piece) => $piece,
+            is_int($piece), is_float($piece) => (string) $piece,
+            is_bool($piece) => $piece ? '1' : '',
+            $piece === null => '',
+            $piece instanceof \Stringable => (string) $piece,
+            default => throw new \UnexpectedValueException('A template produced output that is not text'),
+        };
     }
 
     /**
